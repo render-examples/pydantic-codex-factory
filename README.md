@@ -1,25 +1,60 @@
 # pydantic-codex-factory
 
-An example of running [OpenAI Codex](https://github.com/openai/codex) inside a [Render Sandbox](https://render.com/docs/sandboxes) from a Pydantic model and one Render Workflow task.
+Run [OpenAI Codex](https://github.com/openai/codex) against a Git repo inside a [Render Sandbox](https://render.com/docs/sandboxes), and get back a Pydantic-validated result: a summary, the diff, verify-command output, and an estimated cost. Run it from your machine, or deploy it as one [Render Workflow](https://render.com/docs/workflows) task.
 
-The hosted-loop alternative, where OpenAI runs the agent and the sandbox only executes commands, is [OpenAI Agents API with Render Sandboxes](https://render.com/docs/sandboxes-openai-agents-api). For a multi-stage factory, see [pydantic-software-factory](https://github.com/render-examples/pydantic-software-factory).
+It covers the parts that are easy to get wrong: strict structured output, timeouts, a per-run spending cap, cancellation, always terminating the sandbox, and keeping credentials out of it.
 
-## What it does
+Related examples:
 
-1. `app/dispatch.py` starts the `run_codex` task with an idempotency key, or `--direct` runs the sandbox in this process.
-2. `app/sandbox_run.py` clones your repo on the caller's side, creates a sandbox, uploads the checkout, installs a pinned Codex CLI, and runs `codex exec --json --output-schema`.
-3. Codex's final message is checked against a strict JSON Schema and re-validated with Pydantic.
-4. The run records token usage, an estimated model cost, and an estimated sandbox cost, and kills Codex when the soft cap is crossed.
-5. The sandbox is terminated on success, failure, and cancellation.
+- [OpenAI Agents API with Render Sandboxes](https://render.com/docs/sandboxes-openai-agents-api): OpenAI runs the agent loop, and the sandbox only executes commands.
+- [pydantic-software-factory](https://github.com/render-examples/pydantic-software-factory): a multi-stage factory.
 
-## Quickstart
+## How a run works
 
-You need Python 3.12, [uv](https://docs.astral.sh/uv/), a Render API key, the workspace id (it starts with `tea-`), and an OpenAI API key.
+1. Clone the repo where `run_codex` runs: your machine with `--direct`, or the workflow task. The sandbox never talks to GitHub.
+2. Create a sandbox with an egress allow-list and only `OPENAI_API_KEY` in its env, then upload the checkout.
+3. Install a pinned Codex CLI and run `codex exec --json --output-schema` with a timeout.
+4. Track token usage from the event stream and stop Codex if the spending cap is crossed.
+5. Validate Codex's final answer against a strict JSON Schema, then again with Pydantic.
+6. Collect the diff, run your `--verify` commands, and terminate the sandbox, including after failures and cancellation.
+
+A successful run prints a `JobResult`:
+
+```json
+{
+  "status": "ok",
+  "summary": "One-line README note added to README.md.",
+  "diff": "diff --git a/README.md b/README.md\n...",
+  "verify_results": [{ "command": "python -c 'print(1)'", "exit_code": 0, "output": "1\n" }],
+  "usage": { "input_tokens": 16389, "cached_input_tokens": 8064, "output_tokens": 97 },
+  "estimated_model_usd": 0.004292,
+  "estimated_sandbox_usd": 0.000981,
+  "estimated_total_usd": 0.005273,
+  "sandbox_seconds": 22.354,
+  "sandbox_id": "sbx-...",
+  "error_type": null,
+  "error_message": null
+}
+```
+
+The result never pushes anything. Review the diff, then apply it or open a PR yourself.
+
+| `status` | Meaning |
+| --- | --- |
+| `ok` | Codex answered, the answer validated, and every verify command exited 0. |
+| `timeout` | Codex ran past `--timeout-seconds`. |
+| `budget` | The spending cap was crossed, and Codex was stopped. |
+| `invalid_output` | Codex's final answer did not match the schema. |
+| `cancelled` | The run was canceled. |
+| `failed` | Clone, setup, Codex, or a verify command failed. `error_type` says which. |
+
+## Run it locally
+
+You need Python 3.12, [uv](https://docs.astral.sh/uv/), `git`, a Render API key, your Render workspace ID (it starts with `tea-`), and an OpenAI API key.
 
 ```bash
 uv sync --frozen
-cp .env.example .env
-# fill RENDER_API_KEY, RENDER_WORKSPACE_ID, and OPENAI_API_KEY
+cp .env.example .env   # fill RENDER_API_KEY, RENDER_WORKSPACE_ID, OPENAI_API_KEY
 set -a && source .env && set +a
 
 uv run python -m app.dispatch --direct \
@@ -32,9 +67,25 @@ uv run python -m app.dispatch --direct \
   --plan 1c-2g
 ```
 
-`--direct` does not deploy anything. It creates a real sandbox in your workspace.
+`--direct` runs everything from your machine. It deploys nothing, but it does create a real, billed sandbox in your workspace.
 
-To run it as a workflow, point a Blueprint at this repo (`render.yaml` is included) and dispatch:
+Other flags: `--ref` picks a branch or tag (default `main`), `--verify` and `--env KEY=VALUE` can be repeated, and `--env` is for non-secret config that is set in the sandbox.
+
+## Deploy as a workflow
+
+Create the workflow from `render.yaml` (Dashboard: **New > Blueprint**), or with the CLI:
+
+```bash
+render workflows create --confirm \
+  --name pydantic-codex-factory \
+  --repo https://github.com/<you>/pydantic-codex-factory \
+  --branch main --region oregon --runtime python \
+  --build-command "uv sync --frozen" \
+  --run-command "uv run python -m app.tasks" \
+  --env-file .env
+```
+
+The workflow needs `RENDER_API_KEY`, `RENDER_WORKSPACE_ID`, and `OPENAI_API_KEY`, plus `GITHUB_TOKEN` for private repos. Then start a run from your machine and wait for the result:
 
 ```bash
 uv run python -m app.dispatch \
@@ -44,48 +95,60 @@ uv run python -m app.dispatch \
   --nonce "$(date -u +%Y%m%dT%H%M%S)"
 ```
 
-The task input is a one-element list: the `job` argument. An empty `--nonce` reuses the same idempotency key for the same repo, ref, and prompt. Render returns the original run for 24 hours (`start_task(..., idempotency_key=)`, SDK 1.2.0+). A new nonce starts a new run.
+- **Idempotency.** Each run is started with an idempotency key built from the repo, ref, prompt, and `--nonce`. Render returns the original run for the same key for 24 hours, so a retried dispatch does not start a second billed sandbox. Change `--nonce` to start a new run.
+- **Cancel** with `uv run python -m app.dispatch --cancel trn-...`. The sandbox is still terminated.
+- **Task slug.** The default is `pydantic-codex-factory/run_codex`. Override it with `--task-slug` or `TASK_SLUG`.
+- **Not a flow.** `run_codex` is a single task with retries off. It does not save step results or resume after an interruption, and a retry would open and pay for another sandbox.
 
-Cancel a run with `uv run python -m app.dispatch --cancel trn-...`.
+To change workflow env vars without triggering a deploy:
 
-`uv run python -m app.set_env srv-... LOG_LEVEL=debug` reads `GET /v1/services/{id}/env-vars`, merges keys, and `PUT`s the full list. That save does not deploy. Per-run config should be `JobInput.env` (sandbox env at create time), not a service env change.
+```bash
+uv run python -m app.set_env wfl-... LOG_LEVEL=debug
+```
 
-## Cost and limits
-
-Model prices in `app/budget.py` are list-price estimates (USD per 1,000,000 tokens). Override them with `MODEL_RATES_JSON` or the tracker's `rates` argument. Unknown models use the gpt-4.1 row.
-
-Sandbox cost is **estimated** from elapsed wall-clock time times the documented rates: **$0.12 per CPU-hour** and **$0.019 per GB-hour**. There is no per-sandbox usage API yet. CPU is billed on active CPU, so this estimate assumes the plan's full CPU was busy the whole time. Memory is billed on provisioned GB. See [Limits and Pricing for Render Sandboxes](https://render.com/docs/sandboxes-limits).
-
-The per-run cap is **soft by about one turn**. `codex exec --json` reports usage on `turn.completed`, after that turn is already billed. Pair it with an OpenAI project or organization spend cap and a Render sandbox-group concurrency cap.
-
-Task retries are disabled. A retry would open another sandbox and spend again. The idempotency key only dedupes creation of the root run.
-
-`timeout_seconds` is both the sandbox lifetime and bounded by the workflow task limit (60 seconds through 24 hours).
+It works with a workflow ID or a service ID (`srv-...`). It reads the current list, merges your keys, and writes the full list back, so existing keys are kept. For per-run settings, use `--env` instead.
 
 ## Private repos
 
-The repo is cloned where `run_codex` runs (the workflow task, or your machine with `--direct`), then uploaded with `sandboxes.copy_to`. The sandbox never talks to GitHub and never sees a Git credential.
+Set `GITHUB_TOKEN` (in `.env`, or on the workflow) to a fine-grained token with read-only **Contents** access to the repo. It is used only for the clone and is sent as an HTTP header through `GIT_CONFIG_*` env vars. It never appears in the clone URL, the process arguments, the uploaded `.git/config`, or the sandbox.
 
-For a private repo, set `GITHUB_TOKEN` on the workflow (or in `.env`) to a fine-grained token with read-only **Contents** access to that repo. It is sent as an HTTP header through `GIT_CONFIG_*` env vars, so it is not in the clone URL, the process arguments, or the uploaded `.git/config`. Do not put a token in `--repo`: a URL credential would be saved in `.git/config` and uploaded.
+Do not put a token in `--repo`. Git saves URL credentials in `.git/config`, and that file is uploaded.
 
-## Sandbox egress and image
+## Cost and spending limits
 
-The sandbox allow-list is `api.openai.com`, `registry.npmjs.org`, `pypi.org`, and `files.pythonhosted.org`. `chatgpt.com` is left out on purpose. Codex then logs a non-fatal warning when it cannot refresh its model catalog. API-key runs still call `api.openai.com`. `RENDER_API_KEY` and `GITHUB_TOKEN` are never passed in, and a job `env` that sets either is refused. `OPENAI_API_KEY` and `CODEX_API_KEY` (the same value) are.
+Every result reports `estimated_model_usd`, `estimated_sandbox_usd`, and `estimated_total_usd`.
 
-`codex exec` is started with `--approve-for-me`, which already selects the `workspace-write` sandbox. Codex 0.177.1 rejects that mode when `--sandbox workspace-write` is also passed. Stdin is `/dev/null` so Codex does not wait on "Reading additional input from stdin...".
+- **Model cost** uses list prices in `app/budget.py` (USD per 1M tokens). Override them with `MODEL_RATES_JSON`. Unknown models are priced as `gpt-4.1`.
+- **Sandbox cost** is wall-clock time multiplied by [$0.12 per CPU-hour and $0.019 per GB-hour](https://render.com/docs/sandboxes-limits). There is no per-sandbox usage API yet, and this assumes the full CPU was busy, so treat it as an upper estimate.
+- **`--max-usd` is a soft cap.** Codex reports usage at the end of each turn, after that turn is billed, so a run can go over by about one turn. For a hard limit, also set an OpenAI project spend cap and a Render sandbox-group concurrency cap.
 
-The default image must already provide `git` (for the diff), `node`, and `npm`. The caller also needs `git` for the clone. Codex is installed as `@openai/codex@0.177.1` unless `CODEX_CLI_VERSION` is set. The allow-list does not include Debian package mirrors, so `apt-get` inside the sandbox will not work. Import an image that already has those tools if the default image does not.
+`--timeout-seconds` sets both the sandbox lifetime and the Codex timeout (60 seconds to 24 hours).
 
-If `create` fails ambiguously, the process prints:
+## Sandbox security
 
-```text
-render sandboxes list
-render sandboxes stop <id> --confirm
-```
+- **Secrets.** The sandbox gets `OPENAI_API_KEY` (also set as `CODEX_API_KEY`) and your `--env` values. `RENDER_API_KEY` and `GITHUB_TOKEN` stay outside, and a job that tries to pass either is refused.
+- **Egress.** Only `api.openai.com`, `registry.npmjs.org`, `pypi.org`, and `files.pythonhosted.org` are allowed. `chatgpt.com` is left out on purpose, so Codex logs a harmless warning about refreshing its model catalog.
+- **Image.** The default image must provide `git`, `node`, and `npm`. There is no egress to Debian mirrors, so `apt-get` will not work. Import a custom image if you need more tools.
+- **Codex.** `@openai/codex@0.177.1` is installed unless `CODEX_CLI_VERSION` is set. It runs with `--approve-for-me`, which selects the `workspace-write` sandbox. Don't also pass `--sandbox`, because 0.177.1 rejects the combination.
 
-`stop --confirm` is the CLI command that terminates a sandbox. The SDK method is `terminate`.
+## Troubleshooting
 
-## Checks
+- **A sandbox may be left behind.** If `create` times out or hits a server error, the sandbox may still exist. The run prints how to check: `render sandboxes list`, then `render sandboxes stop <id> --confirm`.
+- **`failed` with `error_type: clone`.** The repo or ref doesn't exist, or a private repo needs `GITHUB_TOKEN`. No sandbox is created in this case.
+- **Quota or billing errors** from OpenAI come back as `failed` with `error_type: codex` and OpenAI's message.
+
+## Project layout
+
+| File | Job |
+| --- | --- |
+| `app/schemas.py` | `JobInput`, `JobResult`, and the strict JSON Schema for Codex's answer |
+| `app/budget.py` | Token and sandbox cost estimates, and the soft cap |
+| `app/sandbox_run.py` | Clone, sandbox lifecycle, Codex run, and cleanup |
+| `app/tasks.py` | The `run_codex` Workflow task |
+| `app/dispatch.py` | CLI to start, wait for, cancel, or `--direct` run a job |
+| `app/set_env.py` | Save service env vars without a deploy |
+
+Tests use a fake sandbox client and never create real sandboxes:
 
 ```bash
 uv run ruff check .

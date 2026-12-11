@@ -6,13 +6,12 @@ import pytest
 from app.schemas import JobInput, JobResult
 from app.tasks import (
     BudgetJobError,
-    CancelledJobError,
     InvalidOutputError,
     TimeoutJobError,
     execute,
     raise_for_result,
 )
-from tests.test_sandbox_run import job
+from tests.fakes import job
 
 
 async def _ok(incoming: JobInput) -> JobResult:
@@ -45,13 +44,12 @@ async def test_typed_error_mapping(status: str, exc_type: type[Exception]) -> No
     assert parsed.sandbox_id == "sbx-1"
 
 
-async def test_cancellation_maps_to_cancelled_job_error() -> None:
+async def test_cancellation_propagates() -> None:
     async def runner(incoming: JobInput) -> JobResult:
         raise asyncio.CancelledError()
 
-    with pytest.raises(CancelledJobError) as caught:
+    with pytest.raises(asyncio.CancelledError):
         await execute(None, job().model_dump(), runner)  # type: ignore[arg-type]
-    assert caught.value.result.status == "cancelled"
 
 
 def test_raise_for_result_round_trip() -> None:

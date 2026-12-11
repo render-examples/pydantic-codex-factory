@@ -8,22 +8,7 @@ from render.sandbox.errors import SandboxCreateWaitError
 
 from app.budget import BudgetTracker
 from app.sandbox_run import DEFAULT_CODEX_VERSION, EGRESS_HOSTS, _interpret, run_codex
-from app.schemas import JobInput
-from tests.fakes import FakeSandboxes, codex_stdout
-
-
-def job(**overrides: object) -> JobInput:
-    data: dict[str, object] = {
-        "repo": "https://github.com/render-examples/pydantic-codex-factory",
-        "prompt": "fix the tests",
-        "verify_commands": ["pytest -q"],
-        "max_usd": 1,
-        "timeout_seconds": 120,
-        "model": "gpt-4.1-mini",
-        "plan": "1c-2g",
-    }
-    data.update(overrides)
-    return JobInput.model_validate(data)
+from tests.fakes import FakeSandboxes, codex_stdout, job
 
 
 async def test_success_cleans_up_and_keeps_render_key_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,7 +157,7 @@ def test_nonzero_exit_prefers_turn_failed_over_stderr_noise() -> None:
     status, summary, error_type, error_message = _interpret(1, stdout, stderr, tracker)
     assert status == "failed"
     assert summary == ""
-    assert error_type == "failed"
+    assert error_type == "codex"
     assert error_message == "schema rejected by the model"
     fallback_status, _, _, fallback = _interpret(1, "not-json\n", stderr, tracker)
     assert fallback_status == "failed"

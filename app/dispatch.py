@@ -17,10 +17,14 @@ import time
 from collections.abc import Callable
 from typing import Any, Protocol, cast
 
+from render import Render
+from render.client import TaskRunStatus
+
 from app.sandbox_run import run_codex
 from app.schemas import JobInput, JobResult
 
-_TERMINAL_OK = {"succeeded", "completed"}
+# COMPLETED is the deprecated spelling of SUCCEEDED.
+_TERMINAL_OK = {TaskRunStatus.SUCCEEDED.value, TaskRunStatus.COMPLETED.value}
 _DEFAULT_SLUG = "pydantic-codex-factory/run_codex"
 
 
@@ -74,9 +78,9 @@ def wait_for_result(
             if not rows:
                 raise RuntimeError(f"{run_id} succeeded without a result")
             return JobResult.model_validate(rows[0])
-        if status == "failed":
+        if status == TaskRunStatus.FAILED.value:
             return _from_failure(details)
-        if status == "canceled":
+        if status == TaskRunStatus.CANCELED.value:
             return JobResult(
                 status="cancelled",
                 error_type="canceled",
@@ -110,13 +114,15 @@ def _error_text(details: Any) -> str:
     return error
 
 
+def _key_value(item: str) -> tuple[str, str]:
+    key, sep, value = item.partition("=")
+    if not key or not sep:
+        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {item!r}")
+    return key, value
+
+
 def _job_from_args(args: argparse.Namespace) -> JobInput:
-    env: dict[str, str] | None = None
-    if args.env:
-        env = {}
-        for item in args.env:
-            key, value = item.split("=", 1)
-            env[key] = value
+    env = dict(args.env) if args.env else None
     return JobInput(
         repo=args.repo,
         ref=args.ref,
@@ -137,7 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt")
     parser.add_argument("--verify", action="append", default=None)
     parser.add_argument(
-        "--env", action="append", default=None, help="KEY=VALUE non-secret sandbox config"
+        "--env",
+        action="append",
+        type=_key_value,
+        default=None,
+        help="KEY=VALUE non-secret sandbox config",
     )
     parser.add_argument("--max-usd", type=float, default=1.0)
     parser.add_argument("--timeout-seconds", type=int, default=600)
@@ -153,22 +163,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.cancel:
-        from render import Render
-
         cancel_job(Render().workflows, args.cancel)
         print(args.cancel)
         return 0
     if not args.repo or not args.prompt:
-        build_parser().error("--repo and --prompt are required")
+        parser.error("--repo and --prompt are required")
     job = _job_from_args(args)
     if args.direct:
         result = asyncio.run(run_codex(job))
         print(result.model_dump_json(indent=2))
         return 0 if result.status == "ok" else 1
-    from render import Render
-
     workflows = Render().workflows
     started = start_job(workflows, job, args.nonce, args.task_slug)
     print(started.id, file=sys.stderr)

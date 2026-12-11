@@ -2,9 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.dispatch import cancel_job, idempotency_key, start_job, wait_for_result
+from app.dispatch import build_parser, cancel_job, idempotency_key, start_job, wait_for_result
 from app.schemas import JobResult
-from tests.test_sandbox_run import job
+from tests.fakes import job
 
 
 def test_idempotency_key_is_stable_and_nonce_changes_it() -> None:
@@ -70,6 +70,13 @@ def test_wait_parses_failed_job_result_and_cancel() -> None:
     assert wait_for_result(canceled, "trn-9", sleep=lambda _seconds: None).status == "cancelled"
     cancel_job(canceled, "trn-9")
     assert canceled.cancelled == ["trn-9"]
+
+
+def test_env_flag_parses_pairs_and_rejects_missing_equals() -> None:
+    args = build_parser().parse_args(["--env", "LOG_LEVEL=debug", "--env", "EMPTY="])
+    assert dict(args.env) == {"LOG_LEVEL": "debug", "EMPTY": ""}
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--env", "NOEQUALS"])
 
 
 def test_wait_gives_up() -> None:

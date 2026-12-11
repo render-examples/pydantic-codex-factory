@@ -94,7 +94,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     updates: dict[str, str] = {}
     for item in args.pairs:
-        key, value = item.split("=", 1)
+        key, sep, value = item.partition("=")
+        if not key or not sep:
+            parser.error(f"expected KEY=VALUE, got {item!r}")
         updates[key] = value
     keys = update_service_env(args.service_id, updates, token=os.environ["RENDER_API_KEY"])
     print("saved without deploy: " + ", ".join(keys))

@@ -7,6 +7,22 @@ from dataclasses import dataclass, field
 
 from render.sandbox import SandboxExecEvent, SandboxExecExit, SandboxExecOutput
 
+from app.schemas import JobInput
+
+
+def job(**overrides: object) -> JobInput:
+    data: dict[str, object] = {
+        "repo": "https://github.com/render-examples/pydantic-codex-factory",
+        "prompt": "fix the tests",
+        "verify_commands": ["pytest -q"],
+        "max_usd": 1,
+        "timeout_seconds": 120,
+        "model": "gpt-4.1-mini",
+        "plan": "1c-2g",
+    }
+    data.update(overrides)
+    return JobInput.model_validate(data)
+
 
 def codex_stdout(summary: str, usage: dict[str, int] | None = None) -> str:
     lines = [

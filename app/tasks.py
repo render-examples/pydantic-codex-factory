@@ -8,7 +8,6 @@ attempt does not start a second billed sandbox. The idempotency key on
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
@@ -84,19 +83,13 @@ async def execute(
     _ctx: TaskContext, payload: dict[str, Any], runner: Runner = run_codex
 ) -> dict[str, Any]:
     job = JobInput.model_validate(payload)
-    try:
-        result = await runner(job)
-    except asyncio.CancelledError as exc:
-        cancelled = JobResult(
-            status="cancelled", error_type="CancelledError", error_message="cancelled"
-        )
-        raise CancelledJobError(cancelled) from exc
-    return raise_for_result(result)
+    # CancelledError propagates unchanged; the runner terminates the sandbox on the way out.
+    return raise_for_result(await runner(job))
 
 
 @app.task(name="run_codex")
-async def run_codex_task(_ctx: TaskContext, job: dict[str, Any]) -> dict[str, Any]:
-    return await execute(_ctx, job)
+async def run_codex_task(ctx: TaskContext, job: dict[str, Any]) -> dict[str, Any]:
+    return await execute(ctx, job)
 
 
 if __name__ == "__main__":

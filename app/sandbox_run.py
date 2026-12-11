@@ -1,6 +1,6 @@
 """Create a Render Sandbox, run Codex, and always terminate it.
 
-SDK 1.5+ `RenderAsync().sandboxes`: `create`, `wait_until_running`, `exec`
+SDK 1.14 `RenderAsync().sandboxes`: `create`, `wait_until_running`, `exec`
 (async iterator, do not await it), `terminate`. `OPENAI_API_KEY` goes into the
 sandbox. `RENDER_API_KEY` does not. An ambiguous `create` (timeout or network
 5xx) may leave a sandbox behind; reconcile commands are printed to stderr.
@@ -183,10 +183,11 @@ def _interpret(
         return "timeout", "", "timeout", failure or "codex exceeded timeout_seconds"
     text = _agent_text(stdout)
     if text is None:
-        kind: JobStatus = "failed" if code != 0 else "invalid_output"
+        if code != 0:
+            return "failed", "", "codex", failure or f"codex exit {code}"
         # A clean exit with no answer is invalid output; keep stderr ahead of the JSONL stream.
-        detail = failure if code != 0 else _clip(stderr or stdout)
-        return kind, "", kind, detail or "codex returned no structured answer"
+        detail = _clip(stderr or stdout) or "codex returned no structured answer"
+        return "invalid_output", "", "invalid_output", detail
     try:
         summary = CodexAnswer.model_validate_json(text).summary
     except ValidationError as exc:

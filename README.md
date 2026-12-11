@@ -7,7 +7,7 @@ The hosted-loop alternative, where OpenAI runs the agent and the sandbox only ex
 ## What it does
 
 1. `app/dispatch.py` starts the `run_codex` task with an idempotency key, or `--direct` runs the sandbox in this process.
-2. `app/sandbox_run.py` creates a sandbox, installs a pinned Codex CLI, clones your repo, and runs `codex exec --json --output-schema`.
+2. `app/sandbox_run.py` clones your repo on the caller's side, creates a sandbox, uploads the checkout, installs a pinned Codex CLI, and runs `codex exec --json --output-schema`.
 3. Codex's final message is checked against a strict JSON Schema and re-validated with Pydantic.
 4. The run records token usage, an estimated model cost, and an estimated sandbox cost, and kills Codex when the soft cap is crossed.
 5. The sandbox is terminated on success, failure, and cancellation.
@@ -62,13 +62,19 @@ Task retries are disabled. A retry would open another sandbox and spend again. T
 
 `timeout_seconds` is both the sandbox lifetime and bounded by the workflow task limit (60 seconds through 24 hours).
 
+## Private repos
+
+The repo is cloned where `run_codex` runs (the workflow task, or your machine with `--direct`), then uploaded with `sandboxes.copy_to`. The sandbox never talks to GitHub and never sees a Git credential.
+
+For a private repo, set `GITHUB_TOKEN` on the workflow (or in `.env`) to a fine-grained token with read-only **Contents** access to that repo. It is sent as an HTTP header through `GIT_CONFIG_*` env vars, so it is not in the clone URL, the process arguments, or the uploaded `.git/config`. Do not put a token in `--repo`: a URL credential would be saved in `.git/config` and uploaded.
+
 ## Sandbox egress and image
 
-The sandbox allow-list is `api.openai.com`, `github.com`, `registry.npmjs.org`, `pypi.org`, and `files.pythonhosted.org`. `chatgpt.com` is left out on purpose. Codex then logs a non-fatal warning when it cannot refresh its model catalog. API-key runs still call `api.openai.com`. `RENDER_API_KEY` is never passed in. `OPENAI_API_KEY` and `CODEX_API_KEY` (the same value) are.
+The sandbox allow-list is `api.openai.com`, `registry.npmjs.org`, `pypi.org`, and `files.pythonhosted.org`. `chatgpt.com` is left out on purpose. Codex then logs a non-fatal warning when it cannot refresh its model catalog. API-key runs still call `api.openai.com`. `RENDER_API_KEY` and `GITHUB_TOKEN` are never passed in, and a job `env` that sets either is refused. `OPENAI_API_KEY` and `CODEX_API_KEY` (the same value) are.
 
 `codex exec` is started with `--approve-for-me`, which already selects the `workspace-write` sandbox. Codex 0.177.1 rejects that mode when `--sandbox workspace-write` is also passed. Stdin is `/dev/null` so Codex does not wait on "Reading additional input from stdin...".
 
-The default image must already provide `git`, `node`, and `npm`. Codex is installed as `@openai/codex@0.177.1` unless `CODEX_CLI_VERSION` is set. The allow-list does not include Debian package mirrors, so `apt-get` inside the sandbox will not work. Import an image that already has those tools if the default image does not.
+The default image must already provide `git` (for the diff), `node`, and `npm`. The caller also needs `git` for the clone. Codex is installed as `@openai/codex@0.177.1` unless `CODEX_CLI_VERSION` is set. The allow-list does not include Debian package mirrors, so `apt-get` inside the sandbox will not work. Import an image that already has those tools if the default image does not.
 
 If `create` fails ambiguously, the process prints:
 

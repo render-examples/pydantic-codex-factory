@@ -6,16 +6,38 @@ from render.client.errors import ServerError
 from render.client.errors import TimeoutError as RenderTimeoutError
 from render.sandbox.errors import SandboxCreateWaitError
 
+from app import sandbox_run
 from app.budget import BudgetTracker
-from app.sandbox_run import DEFAULT_CODEX_VERSION, EGRESS_HOSTS, _interpret, run_codex
+from app.sandbox_run import DEFAULT_CODEX_VERSION, EGRESS_HOSTS, _interpret, git_env, run_codex
+from app.schemas import JobInput
 from tests.fakes import FakeSandboxes, codex_stdout, job
 
+Clones = list[tuple[str, str, str | None]]
 
-async def test_success_cleans_up_and_keeps_render_key_out(monkeypatch: pytest.MonkeyPatch) -> None:
+
+@pytest.fixture(autouse=True)
+def clones(monkeypatch: pytest.MonkeyPatch) -> Clones:
+    """Stub the caller-side `git clone` so tests never reach GitHub."""
+    seen: Clones = []
+
+    async def fake_clone(incoming: JobInput, dest: str, token: str | None) -> tuple[int, str]:
+        seen.append((incoming.ref, dest, token))
+        return 0, ""
+
+    monkeypatch.setattr(sandbox_run, "_clone", fake_clone)
+    return seen
+
+
+async def test_success_cleans_up_and_keeps_secrets_out(
+    monkeypatch: pytest.MonkeyPatch, clones: Clones
+) -> None:
     monkeypatch.setenv("RENDER_API_KEY", "rnd_secret")
     fake = FakeSandboxes()
     result = await run_codex(
-        job(env={"LOG_LEVEL": "debug"}), sandboxes=fake, openai_api_key="sk-test"
+        job(env={"LOG_LEVEL": "debug"}),
+        sandboxes=fake,
+        openai_api_key="sk-test",
+        github_token="ghp_secret",
     )
     assert result.status == "ok"
     assert result.summary == "fixed the tests"
@@ -30,12 +52,19 @@ async def test_success_cleans_up_and_keeps_render_key_out(monkeypatch: pytest.Mo
     assert env["CODEX_API_KEY"] == "sk-test"
     assert env["LOG_LEVEL"] == "debug"
     assert "RENDER_API_KEY" not in env
+    assert "GITHUB_TOKEN" not in env
+    assert "ghp_secret" not in json.dumps(env)
     policy = created["network_policy"]
     assert policy.type == "allow-list"
     assert [rule.domain for rule in policy.rules] == list(EGRESS_HOSTS)
+    assert "github.com" not in EGRESS_HOSTS
     assert created["timeout_seconds"] == 120
+    ref, checkout, token = clones[0]
+    assert (ref, token) == ("main", "ghp_secret")
+    assert fake.uploads == [(checkout, "/root/repo")]
+    assert not any("git clone" in command for command in fake.commands)
+    assert any(command.startswith("chown -R") for command in fake.commands)
     assert any(f"@openai/codex@{DEFAULT_CODEX_VERSION}" in command for command in fake.commands)
-    assert any("git clone --depth 1 --branch main" in command for command in fake.commands)
     assert any('"additionalProperties": false' in command for command in fake.commands)
     codex = next(command for command in fake.commands if "codex exec" in command)
     assert "--approve-for-me" in codex
@@ -164,11 +193,44 @@ def test_nonzero_exit_prefers_turn_failed_over_stderr_noise() -> None:
     assert fallback == stderr
 
 
-async def test_refuses_render_api_key_in_job_env() -> None:
+@pytest.mark.parametrize("name", ["RENDER_API_KEY", "GITHUB_TOKEN"])
+async def test_refuses_host_secrets_in_job_env(name: str) -> None:
     fake = FakeSandboxes()
-    with pytest.raises(ValueError, match="RENDER_API_KEY"):
-        await run_codex(
-            job(env={"RENDER_API_KEY": "rnd"}), sandboxes=fake, openai_api_key="sk-test"
-        )
+    with pytest.raises(ValueError, match=name):
+        await run_codex(job(env={name: "secret"}), sandboxes=fake, openai_api_key="sk-test")
     assert fake.created == []
     assert fake.terminated == []
+
+
+async def test_clone_failure_skips_the_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def failing_clone(incoming: JobInput, dest: str, token: str | None) -> tuple[int, str]:
+        return 128, "fatal: Remote branch nope not found"
+
+    monkeypatch.setattr(sandbox_run, "_clone", failing_clone)
+    fake = FakeSandboxes()
+    result = await run_codex(job(ref="nope"), sandboxes=fake, openai_api_key="sk-test")
+    assert (result.status, result.error_type) == ("failed", "clone")
+    assert "nope" in (result.error_message or "")
+    assert fake.created == []
+
+
+def test_git_env_sends_token_as_header_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+        monkeypatch.delenv(name, raising=False)
+    assert "GIT_CONFIG_COUNT" not in git_env(None)
+    env = git_env("ghp_secret")
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ")
+    assert "ghp_secret" not in env["GIT_CONFIG_VALUE_0"]
+
+
+def test_git_env_keeps_existing_host_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.sslCAInfo")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "/etc/ca.pem")
+    env = git_env("ghp_secret")
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert env["GIT_CONFIG_VALUE_0"] == "/etc/ca.pem"
+    assert env["GIT_CONFIG_KEY_1"] == "http.https://github.com/.extraheader"

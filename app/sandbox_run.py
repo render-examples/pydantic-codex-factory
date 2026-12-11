@@ -1,19 +1,23 @@
-"""Create a Render Sandbox, run Codex, and always terminate it.
+"""Clone the repo, create a Render Sandbox, run Codex, and always terminate it.
 
-SDK 1.14 `RenderAsync().sandboxes`: `create`, `wait_until_running`, `exec`
-(async iterator, do not await it), `terminate`. `OPENAI_API_KEY` goes into the
-sandbox. `RENDER_API_KEY` does not. An ambiguous `create` (timeout or network
-5xx) may leave a sandbox behind; reconcile commands are printed to stderr.
+SDK 1.14 `RenderAsync().sandboxes`: `create`, `wait_until_running`, `copy_to`,
+`exec` (async iterator, do not await it), `terminate`. The repo is cloned on the
+caller's side, with `GITHUB_TOKEN` for private repos, and uploaded with
+`copy_to`, so no Git credential enters the sandbox. `OPENAI_API_KEY` goes in;
+`RENDER_API_KEY` and `GITHUB_TOKEN` do not. An ambiguous `create` (timeout or
+network 5xx) may leave a sandbox behind; reconcile commands are printed to stderr.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
 import shlex
 import sys
+import tempfile
 
 from pydantic import ValidationError
 from render import RenderAsync
@@ -36,41 +40,90 @@ from app.schemas import (
 
 # npm `latest` on 2026-12-11. Override with CODEX_CLI_VERSION.
 DEFAULT_CODEX_VERSION = "0.177.1"
+# The sandbox never talks to GitHub: the checkout is uploaded with `copy_to`.
 EGRESS_HOSTS = (
     "api.openai.com",
-    "github.com",
     "registry.npmjs.org",
     "pypi.org",
     "files.pythonhosted.org",
 )
+# Caller-side credentials that must never reach sandbox env.
+HOST_ONLY_SECRETS = ("RENDER_API_KEY", "GITHUB_TOKEN")
 _AMBIGUOUS = (RenderTimeoutError, TimeoutError, ConnectionError, ServerError)
 
 
 async def run_codex(
-    job: JobInput, *, sandboxes: SandboxClient | None = None, openai_api_key: str | None = None
+    job: JobInput,
+    *,
+    sandboxes: SandboxClient | None = None,
+    openai_api_key: str | None = None,
+    github_token: str | None = None,
 ) -> JobResult:
     client = sandboxes if sandboxes is not None else RenderAsync().sandboxes
     key = openai_api_key if openai_api_key is not None else os.environ.get("OPENAI_API_KEY", "")
     if not key:
         raise RuntimeError("OPENAI_API_KEY is required and is not read from the sandbox")
+    token = github_token if github_token is not None else os.environ.get("GITHUB_TOKEN")
     tracker = BudgetTracker(job.max_usd, job.plan, model=job.model)
-    sandbox_id: str | None = None
+    with tempfile.TemporaryDirectory() as tmp:
+        checkout = os.path.join(tmp, "repo")
+        # Clone before creating the sandbox so a bad repo or ref costs no sandbox time.
+        code, output = await _clone(job, checkout, token)
+        if code != 0:
+            return JobResult(status="failed", error_type="clone", error_message=_clip(output))
+        sandbox_id: str | None = None
+        try:
+            sandbox_id = await _create(client, job, key)
+            await client.wait_until_running(sandbox_id, timeout_seconds=120)
+            await client.copy_to(sandbox_id, checkout, "/root/repo")
+            return await _workload(client, job, sandbox_id, tracker)
+        except SandboxCreateWaitError as exc:
+            sandbox_id = sandbox_id or exc.sandbox_id
+            raise
+        finally:
+            await _cleanup(client, sandbox_id)  # runs for CancelledError too
+
+
+async def _clone(job: JobInput, dest: str, token: str | None) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *("git", "clone", "--depth", "1", "--branch", job.ref, "--", job.repo, dest),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=git_env(token),
+    )
     try:
-        sandbox_id = await _create(client, job, key)
-        await client.wait_until_running(sandbox_id, timeout_seconds=120)
-        return await _workload(client, job, sandbox_id, tracker)
-    except SandboxCreateWaitError as exc:
-        sandbox_id = sandbox_id or exc.sandbox_id
+        out, _ = await proc.communicate()
+    except asyncio.CancelledError:
+        proc.kill()
         raise
-    finally:
-        await _cleanup(client, sandbox_id)  # runs for CancelledError too
+    return proc.returncode or 0, out.decode(errors="replace")
+
+
+def git_env(token: str | None) -> dict[str, str]:
+    """Process env for `git clone`, with the token as an HTTP header.
+
+    The header lives only in this process's env: it is not in argv, the clone
+    URL, or `.git/config`, so the uploaded checkout carries no credential.
+    """
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        # Append after any GIT_CONFIG_* entries the host already sets.
+        n = int(env.get("GIT_CONFIG_COUNT") or 0)
+        env |= {
+            "GIT_CONFIG_COUNT": str(n + 1),
+            f"GIT_CONFIG_KEY_{n}": "http.https://github.com/.extraheader",
+            f"GIT_CONFIG_VALUE_{n}": f"AUTHORIZATION: basic {basic}",
+        }
+    return env
 
 
 async def _create(client: SandboxClient, job: JobInput, api_key: str) -> str:
     policy = NetworkPolicy(type="allow-list", rules=[EgressRule(domain=h) for h in EGRESS_HOSTS])
     env: dict[str, str] = dict(job.env or {})
-    if "RENDER_API_KEY" in env:
-        raise ValueError("refusing to pass RENDER_API_KEY into the sandbox")
+    for name in HOST_ONLY_SECRETS:
+        if name in env:
+            raise ValueError(f"refusing to pass {name} into the sandbox")
     env["OPENAI_API_KEY"] = env["CODEX_API_KEY"] = api_key
     try:
         sandbox = await client.create(
@@ -96,11 +149,8 @@ async def _workload(
             "{ echo 'sandbox image needs git and npm' >&2; exit 127; }; "
             f"npm install -g @openai/codex@{version}",
         ),
-        (
-            "clone",
-            "git clone --depth 1 --branch "
-            f"{shlex.quote(job.ref)} {shlex.quote(job.repo)} /root/repo",
-        ),
+        # `copy_to` keeps the caller's uid/gid; Codex's write sandbox needs files it owns.
+        ("chown", 'chown -R "$(id -u):$(id -g)" /root/repo'),
         ("schema", f"cat > /root/codex-output.schema.json << 'EOF'\n{schema}\nEOF"),
     ]
     for kind, command in prep:

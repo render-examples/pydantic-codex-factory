@@ -47,6 +47,7 @@ class FakeSandboxes:
     diff: str = "diff --git a/a b/a\n"
     commands: list[str] = field(default_factory=list)
     created: list[dict[str, object]] = field(default_factory=list)
+    uploads: list[tuple[str, str]] = field(default_factory=list)
     terminated: list[str] = field(default_factory=list)
 
     async def create(self, **kwargs: object) -> object:
@@ -59,6 +60,11 @@ class FakeSandboxes:
         if self.fail_wait is not None:
             raise self.fail_wait
         return type("Sandbox", (), {"id": sandbox_id, "status": "running"})()
+
+    async def copy_to(
+        self, sandbox_id: str, local_path: str, remote_path: str, **kwargs: object
+    ) -> None:
+        self.uploads.append((local_path, remote_path))
 
     def exec(
         self, sandbox_id: str, command: str, **kwargs: object

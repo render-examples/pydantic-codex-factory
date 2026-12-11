@@ -1,0 +1,16 @@
+services:
+  - type: workflow
+    name: pydantic-codex-factory
+    runtime: python
+    region: oregon
+    repo: https://github.com/render-examples/pydantic-codex-factory
+    branch: main
+    buildCommand: uv sync --frozen
+    startCommand: uv run python tasks.py
+    envVars:
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_WORKSPACE_ID
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false

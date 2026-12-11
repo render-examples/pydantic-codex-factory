@@ -6,7 +6,7 @@ services:
     repo: https://github.com/render-examples/pydantic-codex-factory
     branch: main
     buildCommand: uv sync --frozen
-    startCommand: uv run python tasks.py
+    startCommand: uv run python -m app.tasks
     envVars:
       - key: RENDER_API_KEY
         sync: false

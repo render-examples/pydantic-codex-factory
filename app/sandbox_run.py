@@ -23,8 +23,8 @@ from render.sandbox import EgressRule, NetworkPolicy, SandboxExecExit, SandboxEx
 from render.sandbox.client import SandboxClient
 from render.sandbox.errors import SandboxCreateWaitError
 
-from budget import BudgetTracker, sandbox_usd
-from schemas import (
+from app.budget import BudgetTracker, sandbox_usd
+from app.schemas import (
     CodexAnswer,
     JobInput,
     JobResult,

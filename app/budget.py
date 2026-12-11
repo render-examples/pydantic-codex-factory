@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any, cast
 
-from schemas import UsageSummary, json_dict
+from app.schemas import UsageSummary, json_dict
 
 # $0.12/CPU-hour, $0.019/GB-hour. Plans are `{cpu}c-{gb}g` (or `mb`).
 CPU_USD_PER_HOUR = 0.12

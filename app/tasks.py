@@ -15,8 +15,8 @@ from typing import Any, ClassVar
 from pydantic import ValidationError
 from render import Retry, TaskContext, Workflows
 
-from sandbox_run import run_codex
-from schemas import JobInput, JobResult, JobStatus
+from app.sandbox_run import run_codex
+from app.schemas import JobInput, JobResult, JobStatus
 
 app = Workflows(
     default_retry=Retry(max_retries=0, wait_duration_ms=1000),

@@ -1,4 +1,4 @@
-from set_env import merge_env, update_service_env
+from app.set_env import merge_env, update_service_env
 
 
 def test_read_merge_write_preserves_unrelated_keys_and_does_not_deploy() -> None:

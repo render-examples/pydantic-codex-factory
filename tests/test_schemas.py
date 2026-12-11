@@ -3,7 +3,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from schemas import CodexAnswer, JobInput, JobResult, codex_output_schema, strict_object_schema
+from app.schemas import CodexAnswer, JobInput, JobResult, codex_output_schema, strict_object_schema
 
 
 def _walk(node: object) -> list[dict[str, object]]:

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from budget import BudgetTracker, plan_resources, sandbox_usd
+from app.budget import BudgetTracker, plan_resources, sandbox_usd
 
 
 def _line(**usage: int) -> str:

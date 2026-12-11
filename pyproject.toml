@@ -31,14 +31,7 @@ typeCheckingMode = "strict"
 pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
-include = [
-    "schemas.py",
-    "budget.py",
-    "sandbox_run.py",
-    "tasks.py",
-    "dispatch.py",
-    "set_env.py",
-]
+include = ["app"]
 exclude = [".venv"]
 
 [tool.pytest.ini_options]

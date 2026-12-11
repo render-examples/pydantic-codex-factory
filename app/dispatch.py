@@ -17,8 +17,8 @@ import time
 from collections.abc import Callable
 from typing import Any, Protocol, cast
 
-from sandbox_run import run_codex
-from schemas import JobInput, JobResult
+from app.sandbox_run import run_codex
+from app.schemas import JobInput, JobResult
 
 _TERMINAL_OK = {"succeeded", "completed"}
 _DEFAULT_SLUG = "pydantic-codex-factory/run_codex"

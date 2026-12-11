@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from dispatch import cancel_job, idempotency_key, start_job, wait_for_result
-from schemas import JobResult
+from app.dispatch import cancel_job, idempotency_key, start_job, wait_for_result
+from app.schemas import JobResult
 from tests.test_sandbox_run import job
 
 

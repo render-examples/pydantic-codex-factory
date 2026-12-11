@@ -17,7 +17,7 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any, cast
 
-from schemas import json_dict
+from app.schemas import json_dict
 
 API_ROOT = "https://api.render.com"
 Http = Callable[[str, str, str, object | None], object]

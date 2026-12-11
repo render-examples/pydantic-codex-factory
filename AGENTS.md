@@ -1,6 +1,6 @@
 # Agents
 
-This is a small example, not a platform. Keep the six core modules
+This is a small example, not a platform. Keep the six core modules under `app/`
 (`schemas.py`, `budget.py`, `sandbox_run.py`, `tasks.py`, `dispatch.py`,
 `set_env.py`) lean: one job each.
 

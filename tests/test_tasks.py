@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from schemas import JobInput, JobResult
-from tasks import (
+from app.schemas import JobInput, JobResult
+from app.tasks import (
     BudgetJobError,
     CancelledJobError,
     InvalidOutputError,

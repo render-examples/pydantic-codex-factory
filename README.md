@@ -12,7 +12,7 @@ Related examples:
 ## How a run works
 
 1. Clone the repo where `run_codex` runs: your machine with `--direct`, or the workflow task. The sandbox never talks to GitHub.
-2. Create a sandbox with an egress allow-list and only `OPENAI_API_KEY` in its env, then upload the checkout.
+2. Create a sandbox in a dedicated sandbox group with an egress allow-list and no secrets in its env, then upload the checkout. The group's credential adds the OpenAI key to Codex's requests on the way out.
 3. Install a pinned Codex CLI and run `codex exec --json --output-schema` with a timeout.
 4. Track token usage from the event stream and stop Codex if the spending cap is crossed.
 5. Validate Codex's final answer against a strict JSON Schema, then again with Pydantic.
@@ -57,6 +57,10 @@ uv sync --frozen
 cp .env.example .env   # fill RENDER_API_KEY, RENDER_WORKSPACE_ID, OPENAI_API_KEY
 set -a && source .env && set +a
 
+# One time: create the sandbox group that holds the OpenAI key. Add the printed
+# SANDBOX_GROUP_ID to .env. Needs a workspace admin.
+uv run python -m app.setup_group --concurrency-limit 2
+
 uv run python -m app.dispatch --direct \
   --repo https://github.com/render-examples/pydantic-codex-factory \
   --prompt "Add a one-line README note and stop" \
@@ -85,7 +89,7 @@ render workflows create --confirm \
   --env-file .env
 ```
 
-The workflow needs `RENDER_API_KEY`, `RENDER_WORKSPACE_ID`, and `OPENAI_API_KEY`, plus `GITHUB_TOKEN` for private repos. Then start a run from your machine and wait for the result:
+The workflow needs `RENDER_API_KEY`, `RENDER_WORKSPACE_ID`, and `SANDBOX_GROUP_ID`, plus `GITHUB_TOKEN` for private repos. It does not need `OPENAI_API_KEY`, which is stored only as the sandbox group's credential. Then start a run from your machine and wait for the result:
 
 ```bash
 uv run python -m app.dispatch \
@@ -108,6 +112,12 @@ uv run python -m app.set_env wfl-... LOG_LEVEL=debug
 
 It works with a workflow ID or a service ID (`srv-...`). It reads the current list, merges your keys, and writes the full list back, so existing keys are kept. For per-run settings, use `--env` instead.
 
+## Brokered OpenAI key
+
+The sandbox never holds the OpenAI key. `app/setup_group.py` creates a sandbox group with a [credential](https://render.com/docs/sandboxes) for `api.openai.com` (`/v1/**`). When a sandbox in that group calls OpenAI, Render sets `Authorization: Bearer <key>` on the request. Codex refuses to start without a key, so its env has the placeholder `brokered-by-render`, which Render overwrites.
+
+So a prompt-injected or misbehaving Codex has no key to copy out. Re-run `setup_group` to rotate the key. Use a group of its own: every sandbox in it that calls OpenAI is billed to this key, and the group's `--concurrency-limit` caps how many sandboxes run at once.
+
 ## Private repos
 
 Set `GITHUB_TOKEN` (in `.env`, or on the workflow) to a fine-grained token with read-only **Contents** access to the repo. It is used only for the clone and is sent as an HTTP header through `GIT_CONFIG_*` env vars. It never appears in the clone URL, the process arguments, the uploaded `.git/config`, or the sandbox.
@@ -120,13 +130,13 @@ Every result reports `estimated_model_usd`, `estimated_sandbox_usd`, and `estima
 
 - **Model cost** uses list prices in `app/budget.py` (USD per 1M tokens). Override them with `MODEL_RATES_JSON`. Unknown models are priced as `gpt-4.1`.
 - **Sandbox cost** is wall-clock time multiplied by [$0.12 per CPU-hour and $0.019 per GB-hour](https://render.com/docs/sandboxes-limits). There is no per-sandbox usage API yet, and this assumes the full CPU was busy, so treat it as an upper estimate.
-- **`--max-usd` is a soft cap.** Codex reports usage at the end of each turn, after that turn is billed, so a run can go over by about one turn. For a hard limit, also set an OpenAI project spend cap and a Render sandbox-group concurrency cap.
+- **`--max-usd` is a soft cap.** Codex reports usage at the end of each turn, after that turn is billed, so a run can go over by about one turn. For a hard limit, also set an OpenAI project spend cap, and cap concurrent sandboxes with `setup_group --concurrency-limit`.
 
 `--timeout-seconds` sets both the sandbox lifetime and the Codex timeout (60 seconds to 24 hours).
 
 ## Sandbox security
 
-- **Secrets.** The sandbox gets `OPENAI_API_KEY` (also set as `CODEX_API_KEY`) and your `--env` values. `RENDER_API_KEY` and `GITHUB_TOKEN` stay outside, and a job that tries to pass either is refused.
+- **Secrets.** The sandbox gets only your `--env` values and a placeholder OpenAI key. `RENDER_API_KEY`, `GITHUB_TOKEN`, and `OPENAI_API_KEY` stay outside, and a job that tries to pass any of them is refused.
 - **Egress.** Only `api.openai.com`, `registry.npmjs.org`, `pypi.org`, and `files.pythonhosted.org` are allowed. `chatgpt.com` is left out on purpose, so Codex logs a harmless warning about refreshing its model catalog.
 - **Image.** The default image must provide `git`, `node`, and `npm`. There is no egress to Debian mirrors, so `apt-get` will not work. Import a custom image if you need more tools.
 - **Codex.** `@openai/codex@0.177.1` is installed unless `CODEX_CLI_VERSION` is set. It runs with `--approve-for-me`, which selects the `workspace-write` sandbox. Don't also pass `--sandbox`, because 0.177.1 rejects the combination.
@@ -136,6 +146,7 @@ Every result reports `estimated_model_usd`, `estimated_sandbox_usd`, and `estima
 - **A sandbox may be left behind.** If `create` times out or hits a server error, the sandbox may still exist. The run prints how to check: `render sandboxes list`, then `render sandboxes stop <id> --confirm`.
 - **`failed` with `error_type: clone`.** The repo or ref doesn't exist, or a private repo needs `GITHUB_TOKEN`. No sandbox is created in this case.
 - **Quota or billing errors** from OpenAI come back as `failed` with `error_type: codex` and OpenAI's message.
+- **`401` from OpenAI.** The sandbox isn't in the brokered group, or the credential holds an old key. Check `SANDBOX_GROUP_ID` and re-run `setup_group`.
 
 ## Project layout
 
@@ -147,6 +158,7 @@ Every result reports `estimated_model_usd`, `estimated_sandbox_usd`, and `estima
 | `app/tasks.py` | The `run_codex` Workflow task |
 | `app/dispatch.py` | CLI to start, wait for, cancel, or `--direct` run a job |
 | `app/set_env.py` | Save service env vars without a deploy |
+| `app/setup_group.py` | One-time sandbox group with the brokered OpenAI key |
 
 Tests use a fake sandbox client and never create real sandboxes:
 

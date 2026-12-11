@@ -1,15 +1,17 @@
 # Agents
 
-This is a small example, not a platform. Keep the six core modules under `app/`
-(`schemas.py`, `budget.py`, `sandbox_run.py`, `tasks.py`, `dispatch.py`,
-`set_env.py`) lean: one job each.
+This is a small example, not a platform. Keep the seven core modules under
+`app/` (`schemas.py`, `budget.py`, `sandbox_run.py`, `tasks.py`, `dispatch.py`,
+`set_env.py`, `setup_group.py`) lean: one job each.
 
 Render Workflows is GA. Render Sandboxes is public beta. Do not describe
 Workflow tasks as durable. Only flows save step results and resume.
 
-Never put `RENDER_API_KEY` or `GITHUB_TOKEN` in sandbox env. Pass
-`OPENAI_API_KEY` only, plus non-secret `JobInput.env`. Clone on the caller's
-side and upload with `copy_to`; the sandbox does not reach GitHub.
+No secret goes in sandbox env: not `RENDER_API_KEY`, `GITHUB_TOKEN`, or
+`OPENAI_API_KEY`. The OpenAI key is a sandbox group credential that Render
+injects on egress; the sandbox gets a placeholder plus non-secret
+`JobInput.env`. Clone on the caller's side and upload with `copy_to`; the
+sandbox does not reach GitHub.
 
 ```bash
 uv sync --frozen

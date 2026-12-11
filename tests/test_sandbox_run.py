@@ -8,7 +8,14 @@ from render.sandbox.errors import SandboxCreateWaitError
 
 from app import sandbox_run
 from app.budget import BudgetTracker
-from app.sandbox_run import DEFAULT_CODEX_VERSION, EGRESS_HOSTS, _interpret, git_env, run_codex
+from app.sandbox_run import (
+    BROKERED_KEY,
+    DEFAULT_CODEX_VERSION,
+    EGRESS_HOSTS,
+    _interpret,
+    git_env,
+    run_codex,
+)
 from app.schemas import JobInput
 from tests.fakes import FakeSandboxes, codex_stdout, job
 
@@ -32,11 +39,12 @@ async def test_success_cleans_up_and_keeps_secrets_out(
     monkeypatch: pytest.MonkeyPatch, clones: Clones
 ) -> None:
     monkeypatch.setenv("RENDER_API_KEY", "rnd_secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
     fake = FakeSandboxes()
     result = await run_codex(
         job(env={"LOG_LEVEL": "debug"}),
         sandboxes=fake,
-        openai_api_key="sk-test",
+        sandbox_group_id="sbg-test",
         github_token="ghp_secret",
     )
     assert result.status == "ok"
@@ -48,12 +56,12 @@ async def test_success_cleans_up_and_keeps_secrets_out(
     created = fake.created[0]
     env = created["env"]
     assert isinstance(env, dict)
-    assert env["OPENAI_API_KEY"] == "sk-test"
-    assert env["CODEX_API_KEY"] == "sk-test"
+    assert env["OPENAI_API_KEY"] == env["CODEX_API_KEY"] == BROKERED_KEY
     assert env["LOG_LEVEL"] == "debug"
     assert "RENDER_API_KEY" not in env
     assert "GITHUB_TOKEN" not in env
-    assert "ghp_secret" not in json.dumps(env)
+    assert not any(s in json.dumps(env) for s in ("sk-secret", "rnd_secret", "ghp_secret"))
+    assert created["sandbox_group_id"] == "sbg-test"
     policy = created["network_policy"]
     assert policy.type == "allow-list"
     assert [rule.domain for rule in policy.rules] == list(EGRESS_HOSTS)
@@ -82,7 +90,7 @@ async def test_budget_kills_codex_and_still_terminates() -> None:
         )
     )
     result = await run_codex(
-        job(max_usd=0.01, verify_commands=[]), sandboxes=fake, openai_api_key="sk-test"
+        job(max_usd=0.01, verify_commands=[]), sandboxes=fake, sandbox_group_id="sbg-test"
     )
     assert result.status == "budget"
     assert result.estimated_model_usd > 0.01
@@ -93,14 +101,14 @@ async def test_budget_kills_codex_and_still_terminates() -> None:
 @pytest.mark.parametrize("text", ["not-json", '{"summary": 1}', '{"summary": "x", "extra": true}'])
 async def test_invalid_codex_output(text: str) -> None:
     fake = FakeSandboxes(codex_stdout=codex_stdout(text))
-    result = await run_codex(job(verify_commands=[]), sandboxes=fake, openai_api_key="sk-test")
+    result = await run_codex(job(verify_commands=[]), sandboxes=fake, sandbox_group_id="sbg-test")
     assert result.status == "invalid_output"
     assert fake.terminated == ["sbx-test"]
 
 
 async def test_timeout_status() -> None:
     fake = FakeSandboxes(codex_exit=124, codex_stdout="")
-    result = await run_codex(job(verify_commands=[]), sandboxes=fake, openai_api_key="sk-test")
+    result = await run_codex(job(verify_commands=[]), sandboxes=fake, sandbox_group_id="sbg-test")
     assert result.status == "timeout"
     assert fake.terminated == ["sbx-test"]
 
@@ -108,20 +116,20 @@ async def test_timeout_status() -> None:
 async def test_exec_error_still_terminates() -> None:
     fake = FakeSandboxes(fail_exec=RuntimeError("stream dropped"))
     with pytest.raises(RuntimeError, match="stream dropped"):
-        await run_codex(job(), sandboxes=fake, openai_api_key="sk-test")
+        await run_codex(job(), sandboxes=fake, sandbox_group_id="sbg-test")
     assert fake.terminated == ["sbx-test"]
 
 
 async def test_wait_error_still_terminates() -> None:
     fake = FakeSandboxes(fail_wait=RuntimeError("not running"))
     with pytest.raises(RuntimeError, match="not running"):
-        await run_codex(job(), sandboxes=fake, openai_api_key="sk-test")
+        await run_codex(job(), sandboxes=fake, sandbox_group_id="sbg-test")
     assert fake.terminated == ["sbx-test"]
 
 
 async def test_cancel_still_terminates() -> None:
     fake = FakeSandboxes(hang_codex=True)
-    task = asyncio.create_task(run_codex(job(), sandboxes=fake, openai_api_key="sk-test"))
+    task = asyncio.create_task(run_codex(job(), sandboxes=fake, sandbox_group_id="sbg-test"))
     for _ in range(50):
         if any("codex exec" in command for command in fake.commands):
             break
@@ -140,7 +148,7 @@ async def test_ambiguous_create_prints_reconcile(
 ) -> None:
     fake = FakeSandboxes(fail_create=exc)
     with pytest.raises(type(exc)):
-        await run_codex(job(), sandboxes=fake, openai_api_key="sk-test")
+        await run_codex(job(), sandboxes=fake, sandbox_group_id="sbg-test")
     err = capsys.readouterr().err
     assert "render sandboxes list" in err
     assert "render sandboxes stop <id> --confirm" in err
@@ -152,7 +160,7 @@ async def test_cleanup_failure_is_reported_and_result_kept(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fake = FakeSandboxes(fail_terminate=RuntimeError("terminate timed out"))
-    result = await run_codex(job(verify_commands=[]), sandboxes=fake, openai_api_key="sk-test")
+    result = await run_codex(job(verify_commands=[]), sandboxes=fake, sandbox_group_id="sbg-test")
     assert result.status == "ok"
     err = capsys.readouterr().err
     assert "render sandboxes stop sbx-test --confirm" in err
@@ -166,7 +174,7 @@ async def test_create_wait_error_uses_returned_id() -> None:
         )
     )
     with pytest.raises(SandboxCreateWaitError):
-        await run_codex(job(), sandboxes=fake, openai_api_key="sk-test")
+        await run_codex(job(), sandboxes=fake, sandbox_group_id="sbg-test")
     assert fake.terminated == ["sbx-orphan"]
 
 
@@ -193,11 +201,17 @@ def test_nonzero_exit_prefers_turn_failed_over_stderr_noise() -> None:
     assert fallback == stderr
 
 
-@pytest.mark.parametrize("name", ["RENDER_API_KEY", "GITHUB_TOKEN"])
+async def test_requires_a_sandbox_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SANDBOX_GROUP_ID", raising=False)
+    with pytest.raises(RuntimeError, match="SANDBOX_GROUP_ID"):
+        await run_codex(job(), sandboxes=FakeSandboxes())
+
+
+@pytest.mark.parametrize("name", ["RENDER_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY"])
 async def test_refuses_host_secrets_in_job_env(name: str) -> None:
     fake = FakeSandboxes()
     with pytest.raises(ValueError, match=name):
-        await run_codex(job(env={name: "secret"}), sandboxes=fake, openai_api_key="sk-test")
+        await run_codex(job(env={name: "secret"}), sandboxes=fake, sandbox_group_id="sbg-test")
     assert fake.created == []
     assert fake.terminated == []
 
@@ -208,7 +222,7 @@ async def test_clone_failure_skips_the_sandbox(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(sandbox_run, "_clone", failing_clone)
     fake = FakeSandboxes()
-    result = await run_codex(job(ref="nope"), sandboxes=fake, openai_api_key="sk-test")
+    result = await run_codex(job(ref="nope"), sandboxes=fake, sandbox_group_id="sbg-test")
     assert (result.status, result.error_type) == ("failed", "clone")
     assert "nope" in (result.error_message or "")
     assert fake.created == []

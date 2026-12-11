@@ -3,9 +3,11 @@
 SDK 1.14 `RenderAsync().sandboxes`: `create`, `wait_until_running`, `copy_to`,
 `exec` (async iterator, do not await it), `terminate`. The repo is cloned on the
 caller's side, with `GITHUB_TOKEN` for private repos, and uploaded with
-`copy_to`, so no Git credential enters the sandbox. `OPENAI_API_KEY` goes in;
-`RENDER_API_KEY` and `GITHUB_TOKEN` do not. An ambiguous `create` (timeout or
-network 5xx) may leave a sandbox behind; reconcile commands are printed to stderr.
+`copy_to`, so no Git credential enters the sandbox. The OpenAI key is not passed
+in either: the sandbox group's `api.openai.com` credential (see
+`app/setup_group.py`) adds it to outbound requests, and the sandbox only holds a
+placeholder. An ambiguous `create` (timeout or network 5xx) may leave a sandbox
+behind; reconcile commands are printed to stderr.
 """
 
 from __future__ import annotations
@@ -47,8 +49,11 @@ EGRESS_HOSTS = (
     "pypi.org",
     "files.pythonhosted.org",
 )
-# Caller-side credentials that must never reach sandbox env.
-HOST_ONLY_SECRETS = ("RENDER_API_KEY", "GITHUB_TOKEN")
+# Secrets that must never reach sandbox env.
+HOST_ONLY_SECRETS = ("RENDER_API_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY")
+# Codex will not start without a key. Render replaces this Authorization header
+# with the real key on requests to api.openai.com.
+BROKERED_KEY = "brokered-by-render"
 _AMBIGUOUS = (RenderTimeoutError, TimeoutError, ConnectionError, ServerError)
 
 
@@ -56,13 +61,13 @@ async def run_codex(
     job: JobInput,
     *,
     sandboxes: SandboxClient | None = None,
-    openai_api_key: str | None = None,
+    sandbox_group_id: str | None = None,
     github_token: str | None = None,
 ) -> JobResult:
     client = sandboxes if sandboxes is not None else RenderAsync().sandboxes
-    key = openai_api_key if openai_api_key is not None else os.environ.get("OPENAI_API_KEY", "")
-    if not key:
-        raise RuntimeError("OPENAI_API_KEY is required and is not read from the sandbox")
+    group = sandbox_group_id or os.environ.get("SANDBOX_GROUP_ID", "")
+    if not group:
+        raise RuntimeError("SANDBOX_GROUP_ID is required; create it with app.setup_group")
     token = github_token if github_token is not None else os.environ.get("GITHUB_TOKEN")
     tracker = BudgetTracker(job.max_usd, job.plan, model=job.model)
     with tempfile.TemporaryDirectory() as tmp:
@@ -73,7 +78,7 @@ async def run_codex(
             return JobResult(status="failed", error_type="clone", error_message=_clip(output))
         sandbox_id: str | None = None
         try:
-            sandbox_id = await _create(client, job, key)
+            sandbox_id = await _create(client, job, group)
             await client.wait_until_running(sandbox_id, timeout_seconds=120)
             await client.copy_to(sandbox_id, checkout, "/root/repo")
             return await _workload(client, job, sandbox_id, tracker)
@@ -118,16 +123,20 @@ def git_env(token: str | None) -> dict[str, str]:
     return env
 
 
-async def _create(client: SandboxClient, job: JobInput, api_key: str) -> str:
+async def _create(client: SandboxClient, job: JobInput, group: str) -> str:
     policy = NetworkPolicy(type="allow-list", rules=[EgressRule(domain=h) for h in EGRESS_HOSTS])
     env: dict[str, str] = dict(job.env or {})
     for name in HOST_ONLY_SECRETS:
         if name in env:
             raise ValueError(f"refusing to pass {name} into the sandbox")
-    env["OPENAI_API_KEY"] = env["CODEX_API_KEY"] = api_key
+    env["OPENAI_API_KEY"] = env["CODEX_API_KEY"] = BROKERED_KEY
     try:
         sandbox = await client.create(
-            plan=job.plan, timeout_seconds=job.timeout_seconds, network_policy=policy, env=env
+            plan=job.plan,
+            timeout_seconds=job.timeout_seconds,
+            network_policy=policy,
+            env=env,
+            sandbox_group_id=group,
         )
     except SandboxCreateWaitError:
         raise

@@ -12,7 +12,7 @@ services:
         sync: false
       - key: RENDER_WORKSPACE_ID
         sync: false
-      - key: OPENAI_API_KEY
+      - key: SANDBOX_GROUP_ID
         sync: false
       - key: GITHUB_TOKEN
         sync: false
